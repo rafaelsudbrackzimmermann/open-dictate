@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Voice dictation powered by the free Gemini API — Wispr Flow style.
+
+1st hotkey press: opens a small overlay and starts recording.
+2nd press (or Enter/click on the overlay): stops, transcribes, delivers text.
+Esc on the overlay: cancels without transcribing.
+
+The transcribed text is auto-pasted where your cursor is (via ydotool,
+if available), copied to the clipboard, and shown in an editable review
+window — always the same window, new dictations replace its content.
+"""
+
+import base64
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+APP = "open-dictate"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / APP
+PID_FILE = RUNTIME / "gui.pid"
+WAV_FILE = RUNTIME / "rec.wav"
+EDITOR_PID_FILE = RUNTIME / "editor.pid"  # single review window
+INCOMING_FILE = RUNTIME / "incoming.txt"
+CONFIG_DIR = Path.home() / ".config" / APP
+KEY_FILE = CONFIG_DIR / "api_key"
+STATS_FILE = CONFIG_DIR / "stats.json"
+
+# Model cascade: use the best model until its daily free quota runs out,
+# then fall through to the next one. Daily limits vary per account — check
+# yours at https://aistudio.google.com/rate-limit and adjust if needed.
+MODELS = [
+    ("gemini-3.5-flash", "3.5F", 20),
+    ("gemini-2.5-flash", "2.5F", 20),
+    ("gemini-3-flash-preview", "3F", 20),
+    ("gemini-3.1-flash-lite", "Lite", 500),
+]
+
+# Optional fallback: if Gemini fails and a Groq API key exists, use
+# Whisper (transcription) + Llama (cleanup) on Groq's free tier.
+GROQ_KEY_FILE = CONFIG_DIR / "groq_key"
+GROQ_WHISPER = "whisper-large-v3-turbo"
+GROQ_LLM = "llama-3.3-70b-versatile"
+
+PROMPT = (
+    "The following audio is dictated speech. Transcribe it and return the "
+    "corrected, organized text in the same language that was spoken: proper "
+    "punctuation, no filler words or false starts, no repetitions, faithfully "
+    "keeping the meaning of what was said. Reply with ONLY the final text, "
+    "no comments. If the audio contains no intelligible speech, reply "
+    "exactly: (empty)"
+)
+
+YDOTOOL_SOCKET = "/run/ydotoold.sock"
+
+
+def load_stats() -> dict:
+    import datetime
+    today = datetime.date.today().isoformat()
+    try:
+        stats = json.loads(STATS_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        stats = {}
+    if stats.get("date") != today or "counts" not in stats:
+        stats = {"date": today, "counts": {}, "exhausted": []}
+    return stats
+
+
+def bump_stats(model: str) -> None:
+    stats = load_stats()
+    stats["counts"][model] = stats["counts"].get(model, 0) + 1
+    STATS_FILE.write_text(json.dumps(stats))
+
+
+def mark_exhausted(model: str) -> None:
+    stats = load_stats()
+    if model not in stats["exhausted"]:
+        stats["exhausted"].append(model)
+    STATS_FILE.write_text(json.dumps(stats))
+
+
+def usage_line() -> str:
+    stats = load_stats()
+    return " · ".join(
+        f"{label} {stats['counts'].get(model, 0)}/{limit}"
+        for model, label, limit in MODELS
+    )
+
+
+def transcribe(wav_path: Path) -> tuple[str, str]:
+    """Try each model in the cascade; return (text, model label)."""
+    api_key = KEY_FILE.read_text().strip()
+    audio_b64 = base64.b64encode(wav_path.read_bytes()).decode()
+    body = json.dumps({
+        "contents": [{
+            "parts": [
+                {"text": PROMPT},
+                {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
+            ],
+        }],
+    }).encode()
+
+    stats = load_stats()
+    last_err: Exception | None = None
+    for model, label, limit in MODELS:
+        if model in stats["exhausted"] or stats["counts"].get(model, 0) >= limit:
+            continue
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=body,
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.load(resp)
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            bump_stats(model)
+            return text, label
+        except urllib.error.HTTPError as e:
+            # 429 = daily quota exhausted; 404 = model unavailable for this
+            # account. Either way, move on to the next model in the cascade.
+            if e.code in (429, 404):
+                mark_exhausted(model)
+                stats = load_stats()
+                last_err = e
+                continue
+            raise
+    if last_err:
+        raise last_err
+    raise RuntimeError("Daily Gemini quota exhausted on every model")
+
+
+def transcribe_groq(wav_path: Path) -> str:
+    """Plan B: transcribe with Whisper on Groq, clean up with Llama."""
+    key = GROQ_KEY_FILE.read_text().strip()
+
+    boundary = "----open-dictate-multipart"
+    parts = b""
+    for name, value in (("model", GROQ_WHISPER), ("response_format", "text")):
+        parts += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode()
+    parts += (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n"
+    ).encode() + wav_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        data=parts,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        raw_text = resp.read().decode().strip()
+
+    # Clean the text up with the LLM; on failure, return the raw transcript.
+    try:
+        body = json.dumps({
+            "model": GROQ_LLM,
+            "messages": [
+                {"role": "system", "content": (
+                    "Correct and organize the user's dictated text in its "
+                    "original language: proper punctuation, no filler words, "
+                    "no repetitions, faithfully keeping the meaning. Reply "
+                    "with ONLY the final text."
+                )},
+                {"role": "user", "content": raw_text},
+            ],
+        }).encode()
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.load(resp)
+        return data["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return raw_text
+
+
+def run_gui() -> None:
+    from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+    from PyQt6.QtWidgets import (
+        QApplication, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+        QVBoxLayout, QWidget,
+    )
+
+    class Editor(QWidget):
+        """Editable window with the transcript, for reviewing before use."""
+
+        def __init__(self, text: str, stats_line: str):
+            super().__init__()
+            self.setWindowTitle("Dictation — review text")
+            self.resize(560, 320)
+            # appear without stealing focus from where the text was pasted
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            # single window: register PID and listen for SIGUSR2 to receive
+            # the transcripts of subsequent dictations
+            EDITOR_PID_FILE.write_text(str(os.getpid()))
+            self._incoming = False
+            signal.signal(signal.SIGUSR2, self._on_sigusr2)
+            self.poll = QTimer(self)
+            self.poll.timeout.connect(self._check_incoming)
+            self.poll.start(300)
+            self.setStyleSheet(
+                "QWidget { background-color: #1e1e2e; color: #cdd6f4; }"
+                "QPlainTextEdit { background-color: #313244; border-radius: 8px;"
+                "  padding: 10px; font-size: 15px; color: #cdd6f4; }"
+                "QPushButton { background-color: #45475a; border-radius: 6px;"
+                "  padding: 8px 18px; font-size: 14px; }"
+                "QPushButton:hover { background-color: #585b70; }"
+            )
+            self.edit = QPlainTextEdit()
+            self.edit.setPlainText(text)
+            self.copy_btn = QPushButton("📋 Copy")
+            self.copy_btn.clicked.connect(self.copy_text)
+            close_btn = QPushButton("Close")
+            close_btn.clicked.connect(self.close)
+            info = QLabel(stats_line)
+            info.setStyleSheet("color: #6c7086; font-size: 12px;")
+
+            row = QHBoxLayout()
+            row.addWidget(info)
+            row.addStretch()
+            row.addWidget(self.copy_btn)
+            row.addWidget(close_btn)
+            lay = QVBoxLayout(self)
+            lay.addWidget(self.edit)
+            lay.addLayout(row)
+
+        def copy_text(self):
+            subprocess.run(
+                ["wl-copy"],
+                input=self.edit.toPlainText().encode(),
+                check=False,
+            )
+            self.copy_btn.setText("✅ Copied!")
+            QTimer.singleShot(1500, lambda: self.copy_btn.setText("📋 Copy"))
+
+        def _on_sigusr2(self, *_):
+            self._incoming = True
+
+        def _check_incoming(self):
+            if not self._incoming:
+                return
+            self._incoming = False
+            try:
+                new_text = INCOMING_FILE.read_text().strip()
+                INCOMING_FILE.unlink(missing_ok=True)
+            except FileNotFoundError:
+                return
+            if not new_text:
+                return
+            # replace the previous text — each new dictation clears the window
+            self.edit.setPlainText(new_text)
+            cursor = self.edit.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.edit.setTextCursor(cursor)
+            self.raise_()
+
+        def keyPressEvent(self, ev):
+            if ev.key() == Qt.Key.Key_Escape:
+                self.close()
+
+        def closeEvent(self, ev):
+            EDITOR_PID_FILE.unlink(missing_ok=True)
+            ev.accept()
+
+    class Worker(QThread):
+        done = pyqtSignal(str)
+        failed = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.engine = "Gemini"
+
+        def run(self):
+            try:
+                text, label = transcribe(WAV_FILE)
+                self.engine = f"Gemini {label}"
+                self.done.emit(text)
+                return
+            except urllib.error.HTTPError as e:
+                if e.code in (429, 404):
+                    gemini_err = ("Daily Gemini quota exhausted on every "
+                                  "model! It resets overnight (midnight PT).")
+                else:
+                    gemini_err = f"Gemini API error ({e.code})"
+            except Exception as e:
+                gemini_err = str(e)
+
+            # plan B: Groq (if a key is configured)
+            if GROQ_KEY_FILE.exists():
+                try:
+                    self.engine = "Groq"
+                    self.done.emit(transcribe_groq(WAV_FILE))
+                    return
+                except Exception as e:
+                    self.failed.emit(f"{gemini_err} — and Groq also failed: {e}")
+                    return
+            self.failed.emit(gemini_err)
+
+    class Box(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.Tool
+            )
+            self.setWindowTitle("Dictation")
+            self.setStyleSheet(
+                "QWidget { background-color: #1e1e2e; border-radius: 14px; }"
+                "QLabel { color: #cdd6f4; font-size: 15px; background: transparent; }"
+            )
+            self.setFixedSize(340, 110)
+
+            self.dot = QLabel("🔴")
+            self.dot.setStyleSheet("font-size: 22px; background: transparent;")
+            self.status = QLabel("Recording…")
+            self.status.setStyleSheet(
+                "font-size: 17px; font-weight: bold; color: #f38ba8;"
+            )
+            self.clock = QLabel("0:00")
+            self.clock.setStyleSheet("color: #a6adc8;")
+            self.hint = QLabel(
+                f"hotkey/Enter: finish · Esc: cancel\ntoday: {usage_line()}"
+            )
+            self.hint.setStyleSheet("font-size: 11px; color: #6c7086;")
+
+            top = QHBoxLayout()
+            top.addWidget(self.dot)
+            top.addWidget(self.status)
+            top.addStretch()
+            top.addWidget(self.clock)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(18, 14, 18, 12)
+            lay.addLayout(top)
+            lay.addWidget(self.hint)
+
+            self.seconds = 0
+            self.finishing = False
+            self.stop_requested = False
+
+            RUNTIME.mkdir(parents=True, exist_ok=True)
+            WAV_FILE.unlink(missing_ok=True)
+            self.rec = subprocess.Popen(
+                ["pw-record", "--format", "s16", "--rate", "16000",
+                 "--channels", "1", str(WAV_FILE)],
+            )
+            PID_FILE.write_text(str(os.getpid()))
+
+            signal.signal(signal.SIGUSR1, self._on_sigusr1)
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self._tick)
+            self.timer.start(500)
+
+        def _on_sigusr1(self, *_):
+            self.stop_requested = True
+
+        def _tick(self):
+            if self.stop_requested and not self.finishing:
+                self.finish()
+                return
+            self.seconds += 0.5
+            s = int(self.seconds)
+            self.clock.setText(f"{s // 60}:{s % 60:02d}")
+            self.dot.setText("🔴" if s % 2 == 0 else "⚪")
+
+        def _stop_recorder(self):
+            if self.rec.poll() is None:
+                self.rec.send_signal(signal.SIGINT)
+                try:
+                    self.rec.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.rec.kill()
+
+        def finish(self):
+            self.finishing = True
+            self._stop_recorder()
+            if not WAV_FILE.exists() or WAV_FILE.stat().st_size < 1000:
+                self._end("Empty audio.", error=True)
+                return
+            self.status.setText("Transcribing…")
+            self.status.setStyleSheet(
+                "font-size: 17px; font-weight: bold; color: #f9e2af;"
+            )
+            self.dot.setText("⏳")
+            self.hint.setText("sending to Gemini…")
+            self.worker = Worker()
+            self.worker.done.connect(self._on_text)
+            self.worker.failed.connect(lambda m: self._end(m, error=True))
+            self.worker.start()
+
+        def _on_text(self, text: str):
+            if not text or "(empty)" in text[:20]:
+                self._end("No speech detected in the audio.", error=True)
+                return
+            subprocess.run(["wl-copy"], input=text.encode(), check=False)
+            engine = getattr(self.worker, "engine", "Gemini")
+            stats_line = f"{engine} · today: {usage_line()}"
+            subprocess.run(
+                ["notify-send", "-a", "Dictation",
+                 f"✅ Copied! Paste with Ctrl+V — {stats_line}"],
+                check=False,
+            )
+            # release the PID so a new dictation can start while the review
+            # window stays open
+            PID_FILE.unlink(missing_ok=True)
+            WAV_FILE.unlink(missing_ok=True)
+
+            # hide the overlay first: focus returns to the window the user
+            # was in, which is where the text will be pasted
+            self.hide()
+            QTimer.singleShot(450, lambda: self._deliver(text, stats_line))
+
+        def _deliver(self, text: str, stats_line: str):
+            # paste the text where the cursor is (Wispr Flow style).
+            # KWin does not support wtype's virtual keyboard protocol, so we
+            # use ydotool to press Ctrl+V (the text is on the clipboard).
+            if shutil.which("ydotool") and Path(YDOTOOL_SOCKET).exists():
+                env = dict(os.environ, YDOTOOL_SOCKET=YDOTOOL_SOCKET)
+                subprocess.run(
+                    ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"],
+                    env=env, check=False,
+                )
+
+            # review window: deliver to the existing one, or open a new one
+            if EDITOR_PID_FILE.exists():
+                try:
+                    epid = int(EDITOR_PID_FILE.read_text())
+                    os.kill(epid, 0)  # still alive?
+                    INCOMING_FILE.write_text(text)
+                    os.kill(epid, signal.SIGUSR2)
+                    QApplication.quit()
+                    return
+                except (ProcessLookupError, ValueError):
+                    EDITOR_PID_FILE.unlink(missing_ok=True)
+
+            self.editor = Editor(text, stats_line)
+            self.editor.show()
+            self.close()
+
+        def _end(self, msg: str, error: bool = False):
+            if error:
+                subprocess.run(
+                    ["notify-send", "-u", "critical", "-a", "Dictation",
+                     "Dictation", msg],
+                    check=False,
+                )
+            PID_FILE.unlink(missing_ok=True)
+            WAV_FILE.unlink(missing_ok=True)
+            QApplication.quit()
+
+        def cancel(self):
+            self.finishing = True
+            self._stop_recorder()
+            self._end("Cancelled.")
+
+        def keyPressEvent(self, ev):
+            if ev.key() == Qt.Key.Key_Escape:
+                self.cancel()
+            elif ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not self.finishing:
+                    self.finish()
+
+        def mousePressEvent(self, ev):
+            if not self.finishing:
+                self.finish()
+
+        def closeEvent(self, ev):
+            self._stop_recorder()
+            PID_FILE.unlink(missing_ok=True)
+            ev.accept()
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(True)
+    box = Box()
+    box.show()
+    sys.exit(app.exec())
+
+
+def main() -> None:
+    if not KEY_FILE.exists():
+        subprocess.run(
+            ["notify-send", "-u", "critical", "-a", "Dictation",
+             "API key not found", f"Save your Gemini API key to {KEY_FILE}"],
+            check=False,
+        )
+        sys.exit(1)
+
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text())
+            os.kill(pid, signal.SIGUSR1)
+            return
+        except (ProcessLookupError, ValueError):
+            PID_FILE.unlink(missing_ok=True)
+
+    run_gui()
+
+
+if __name__ == "__main__":
+    main()

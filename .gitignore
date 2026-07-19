@@ -1,0 +1,7 @@
+# Never commit personal API keys
+api_key
+groq_key
+*.key
+
+__pycache__/
+*.pyc

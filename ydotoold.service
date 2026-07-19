@@ -1,0 +1,10 @@
+[Unit]
+Description=ydotool daemon (keyboard injection for open-dictate auto-paste)
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/bin/ydotoold --socket-path=/run/ydotoold.sock --socket-perm=0666
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
