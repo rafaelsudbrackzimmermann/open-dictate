@@ -18,6 +18,10 @@ daily quotas.
 |---|---|
 | ![Recording overlay](screenshots/recording.png) | ![Review window](screenshots/review.png) |
 
+| Connection failure with retry | API key setup (masked) |
+|---|---|
+| ![Failure overlay with retry](screenshots/retry.png) | ![API key setup window](screenshots/keys.png) |
+
 ## How it works
 
 1. Press the hotkey. A small overlay appears and starts recording.
@@ -40,6 +44,12 @@ Extras you get for free:
   back to Whisper + Llama on Groq's free tier.
 - **Hallucination guard**: silent or empty audio is detected and
   discarded instead of producing invented text.
+- **Retry on failure**: if the network drops or the API errors out, your
+  audio is kept and the overlay shows a Retry button. Fix your connection
+  and try again without losing the dictation.
+- **In-app key setup**: set or change your API keys from the interface
+  (discreet 🔑 icon). Keys are displayed masked, no config file editing
+  is needed, and the setup window opens automatically on first run.
 
 ## Requirements
 
@@ -84,6 +94,11 @@ session start. This is the number one "it doesn't work" cause!
 
 ### Manual key setup
 
+You can also skip this entirely: run the app without a key and the key
+setup window opens by itself. Later, the small **🔑** icon in the review
+window (or on the failure overlay) edits both keys at any time, with the
+values masked like a password field.
+
 ```bash
 mkdir -p ~/.config/open-dictate
 echo 'YOUR-GEMINI-API-KEY' > ~/.config/open-dictate/api_key
@@ -102,6 +117,8 @@ echo 'gsk_YOUR-GROQ-KEY' > ~/.config/open-dictate/groq_key
 | Cancel | **Esc** on the overlay |
 | Re-copy edited text | **📋 Copy** button in the review window |
 | Close review window | **Esc** or **Close**, or just leave it open |
+| Retry a failed transcription | **🔄 Retry** button, **Enter**, or the hotkey |
+| Change API keys | small **🔑** icon (review window or failure overlay) |
 
 ## Custom writing style
 
@@ -143,7 +160,14 @@ requests per day on top.
 - **No auto-paste:** check `systemctl status ydotoold`. Without it, the
   text still lands on the clipboard, so paste with Ctrl+V. Note that most
   terminals use Ctrl+Shift+V, so paste manually there.
-- **"API key not found" notification:** see *Manual key setup* above.
+- **No API key configured:** the key setup window opens automatically.
+  Paste your key there, or see *Manual key setup* above.
+- **Transcription failed (no internet, API down):** the overlay keeps
+  your audio and shows a **🔄 Retry** button. Reconnect and retry; the
+  dictation is only discarded if you press Cancel. Connectivity is
+  checked before sending and every 10 seconds while transcribing, so a
+  dropped connection fails fast. There is no total time limit, so long
+  dictations can take as long as they need.
 - **"No speech detected":** the audio was silent or unintelligible, so
   the guard against AI-invented text kicked in.
 - **Recording is empty:** test your mic with

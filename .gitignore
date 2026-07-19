@@ -3,5 +3,8 @@ api_key
 groq_key
 *.key
 
+# Local notes, never published
+IDEIAS-FUTURAS.md
+
 __pycache__/
 *.pyc

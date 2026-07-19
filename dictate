@@ -7,7 +7,7 @@ Esc on the overlay: cancels without transcribing.
 
 The transcribed text is auto-pasted where your cursor is (via ydotool,
 if available), copied to the clipboard, and shown in an editable review
-window. It is always the same window:, new dictations replace its content.
+window. It is always the same window: new dictations replace its content.
 """
 
 import base64
@@ -71,6 +71,19 @@ def build_prompt(base: str) -> str:
         return base
     return f"{base}\n\nUser style preferences (follow them): {style}"
 
+
+def has_connection(timeout: float = 4.0) -> bool:
+    """Fast internet check, straight to an IP (DNS can hang with no network)."""
+    import socket
+    for host, port in (("8.8.8.8", 53), ("1.1.1.1", 443)):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 YDOTOOL_SOCKET = "/run/ydotoold.sock"
 
 
@@ -132,7 +145,9 @@ def transcribe(wav_path: Path) -> tuple[str, str]:
                      "x-goog-api-key": api_key},
         )
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            # generous timeout: transcribing long audio can take a while.
+            # A connection drop mid-request is caught by the GUI watchdog.
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 data = json.load(resp)
             text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
             bump_stats(model)
@@ -177,7 +192,7 @@ def transcribe_groq(wav_path: Path) -> str:
             "Content-Type": f"multipart/form-data; boundary={boundary}",
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=300) as resp:
         raw_text = resp.read().decode().strip()
 
     # Clean the text up with the LLM; on failure, return the raw transcript.
@@ -209,12 +224,107 @@ def transcribe_groq(wav_path: Path) -> str:
         return raw_text
 
 
-def run_gui() -> None:
+def run_gui(mode: str = "record") -> None:
     from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
     from PyQt6.QtWidgets import (
-        QApplication, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-        QVBoxLayout, QWidget,
+        QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit,
+        QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
     )
+
+    # discreet key-button style: almost invisible until hovered
+    KEY_BTN_STYLE = (
+        "QPushButton { background: transparent; border: none;"
+        "  font-size: 13px; color: #6c7086; padding: 4px 6px; }"
+        "QPushButton:hover { color: #cdd6f4; background-color: #313244;"
+        "  border-radius: 6px; }"
+    )
+
+    class KeyEditor(QWidget):
+        """Window for setting the API keys without touching config files."""
+
+        def __init__(self, first_run: bool = False):
+            super().__init__()
+            self.first_run = first_run
+            self.setWindowTitle("Dictation: API keys")
+            self.resize(540, 230)
+            self.setStyleSheet(
+                "QWidget { background-color: #1e1e2e; color: #cdd6f4; }"
+                "QLineEdit { background-color: #313244; border-radius: 6px;"
+                "  padding: 8px; font-size: 13px; color: #cdd6f4; }"
+                "QPushButton { background-color: #45475a; border-radius: 6px;"
+                "  padding: 8px 18px; font-size: 14px; }"
+                "QPushButton:hover { background-color: #585b70; }"
+            )
+            info1 = QLabel(
+                "Free Gemini API key (create one at aistudio.google.com/apikey):"
+            )
+            info1.setStyleSheet("color: #6c7086; font-size: 12px;")
+            self.gemini = QLineEdit()
+            try:
+                self.gemini.setText(KEY_FILE.read_text().strip())
+            except FileNotFoundError:
+                pass
+            info2 = QLabel(
+                "Groq API key, optional (console.groq.com), used as a "
+                "fallback when Gemini fails:"
+            )
+            info2.setStyleSheet("color: #6c7086; font-size: 12px;")
+            self.groq = QLineEdit()
+            try:
+                self.groq.setText(GROQ_KEY_FILE.read_text().strip())
+            except FileNotFoundError:
+                pass
+            # keys hidden by default (dots), like a password field
+            for field in (self.gemini, self.groq):
+                field.setEchoMode(QLineEdit.EchoMode.Password)
+            self.show_cb = QCheckBox("Show keys")
+            self.show_cb.setStyleSheet("color: #6c7086; font-size: 12px;")
+            self.show_cb.toggled.connect(self._toggle_echo)
+            save_btn = QPushButton("💾 Save")
+            save_btn.clicked.connect(self.save)
+            cancel_btn = QPushButton("Cancel")
+            cancel_btn.clicked.connect(self.close)
+            row = QHBoxLayout()
+            row.addWidget(self.show_cb)
+            row.addStretch()
+            row.addWidget(save_btn)
+            row.addWidget(cancel_btn)
+            lay = QVBoxLayout(self)
+            lay.addWidget(info1)
+            lay.addWidget(self.gemini)
+            lay.addWidget(info2)
+            lay.addWidget(self.groq)
+            lay.addLayout(row)
+
+        def _toggle_echo(self, on: bool):
+            mode = (QLineEdit.EchoMode.Normal if on
+                    else QLineEdit.EchoMode.Password)
+            self.gemini.setEchoMode(mode)
+            self.groq.setEchoMode(mode)
+
+        def save(self):
+            KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            key = self.gemini.text().strip()
+            if key:
+                KEY_FILE.write_text(key + "\n")
+                KEY_FILE.chmod(0o600)
+            groq = self.groq.text().strip()
+            if groq:
+                GROQ_KEY_FILE.write_text(groq + "\n")
+                GROQ_KEY_FILE.chmod(0o600)
+            else:
+                GROQ_KEY_FILE.unlink(missing_ok=True)
+            if self.first_run and key:
+                subprocess.run(
+                    ["notify-send", "-a", "Dictation",
+                     "✅ Key saved! Press your hotkey to start dictating."],
+                    check=False,
+                )
+            self.close()
+
+        def keyPressEvent(self, ev):
+            if ev.key() == Qt.Key.Key_Escape:
+                self.close()
 
     class StyleEditor(QWidget):
         """Window for editing the user's writing style preferences."""
@@ -296,12 +406,17 @@ def run_gui() -> None:
             close_btn.clicked.connect(self.close)
             style_btn = QPushButton("⚙️ Style")
             style_btn.clicked.connect(self.open_style)
+            key_btn = QPushButton("🔑")
+            key_btn.setToolTip("API keys")
+            key_btn.setStyleSheet(KEY_BTN_STYLE)
+            key_btn.clicked.connect(self.open_keys)
             info = QLabel(stats_line)
             info.setStyleSheet("color: #6c7086; font-size: 12px;")
 
             row = QHBoxLayout()
             row.addWidget(info)
             row.addStretch()
+            row.addWidget(key_btn)
             row.addWidget(style_btn)
             row.addWidget(self.copy_btn)
             row.addWidget(close_btn)
@@ -323,6 +438,12 @@ def run_gui() -> None:
             self.style_win.show()
             self.style_win.raise_()
             self.style_win.activateWindow()
+
+        def open_keys(self):
+            self.key_win = KeyEditor()
+            self.key_win.show()
+            self.key_win.raise_()
+            self.key_win.activateWindow()
 
         def _on_sigusr2(self, *_):
             self._incoming = True
@@ -362,6 +483,11 @@ def run_gui() -> None:
             self.engine = "Gemini"
 
         def run(self):
+            # quick check before sending: with no internet, fail right away
+            # instead of leaving the request hanging until the network is back
+            if not has_connection():
+                self.failed.emit("No internet connection.")
+                return
             try:
                 text, label = transcribe(WAV_FILE)
                 self.engine = f"Gemini {label}"
@@ -383,7 +509,7 @@ def run_gui() -> None:
                     self.done.emit(transcribe_groq(WAV_FILE))
                     return
                 except Exception as e:
-                    self.failed.emit(f"{gemini_err}. Groq also failed too: {e}")
+                    self.failed.emit(f"{gemini_err}. Groq also failed: {e}")
                     return
             self.failed.emit(gemini_err)
 
@@ -399,6 +525,9 @@ def run_gui() -> None:
             self.setStyleSheet(
                 "QWidget { background-color: #1e1e2e; border-radius: 14px; }"
                 "QLabel { color: #cdd6f4; font-size: 15px; background: transparent; }"
+                "QPushButton { background-color: #45475a; color: #cdd6f4;"
+                "  border-radius: 6px; padding: 6px 12px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #585b70; }"
             )
             self.setFixedSize(340, 110)
 
@@ -414,6 +543,22 @@ def run_gui() -> None:
                 f"hotkey/Enter: finish · Esc: cancel\ntoday: {usage_line()}"
             )
             self.hint.setStyleSheet("font-size: 11px; color: #6c7086;")
+            self.hint.setWordWrap(True)
+
+            # "failed" mode buttons: hidden until an error happens
+            self.retry_btn = QPushButton("🔄 Retry")
+            self.retry_btn.clicked.connect(self._retry)
+            self.key_btn = QPushButton("🔑")
+            self.key_btn.setToolTip("API keys")
+            self.key_btn.setStyleSheet(KEY_BTN_STYLE)
+            self.key_btn.clicked.connect(self._open_keys)
+            self.abort_btn = QPushButton("Cancel")
+            self.abort_btn.clicked.connect(self.cancel)
+            self._fail_btns = (self.retry_btn, self.key_btn, self.abort_btn)
+            btn_row = QHBoxLayout()
+            for b in self._fail_btns:
+                b.hide()
+                btn_row.addWidget(b)
 
             top = QHBoxLayout()
             top.addWidget(self.dot)
@@ -424,10 +569,12 @@ def run_gui() -> None:
             lay.setContentsMargins(18, 14, 18, 12)
             lay.addLayout(top)
             lay.addWidget(self.hint)
+            lay.addLayout(btn_row)
 
             self.seconds = 0
             self.finishing = False
             self.stop_requested = False
+            self.retry_mode = False
 
             RUNTIME.mkdir(parents=True, exist_ok=True)
             WAV_FILE.unlink(missing_ok=True)
@@ -442,12 +589,24 @@ def run_gui() -> None:
             self.timer.timeout.connect(self._tick)
             self.timer.start(500)
 
+            # connection watchdog while transcribing: if the internet drops
+            # mid-request, abort and offer a retry instead of waiting forever.
+            # There is no total time limit: long transcriptions can take long.
+            self.conn_watch = QTimer(self)
+            self.conn_watch.timeout.connect(self._check_conn)
+
         def _on_sigusr1(self, *_):
             self.stop_requested = True
 
         def _tick(self):
-            if self.stop_requested and not self.finishing:
-                self.finish()
+            if self.stop_requested:
+                self.stop_requested = False
+                if self.retry_mode:
+                    self._retry()
+                elif not self.finishing:
+                    self.finish()
+                return
+            if self.finishing:
                 return
             self.seconds += 0.5
             s = int(self.seconds)
@@ -476,10 +635,72 @@ def run_gui() -> None:
             self.hint.setText("sending to Gemini…")
             self.worker = Worker()
             self.worker.done.connect(self._on_text)
-            self.worker.failed.connect(lambda m: self._end(m, error=True))
+            self.worker.failed.connect(self._on_fail)
             self.worker.start()
+            self.conn_watch.start(10000)
+
+        def _check_conn(self):
+            if not hasattr(self, "worker") or not self.worker.isRunning():
+                self.conn_watch.stop()
+                return
+            if has_connection():
+                return
+            self.conn_watch.stop()
+            try:
+                self.worker.done.disconnect()
+                self.worker.failed.disconnect()
+            except TypeError:
+                pass
+            self.worker.terminate()
+            self.worker.wait(2000)
+            self._on_fail("The internet dropped during transcription.")
+
+        def _on_fail(self, msg: str):
+            self.conn_watch.stop()
+            # do NOT delete the audio or close: give the user a chance to
+            # fix their connection (or key) and retry without losing the
+            # dictation
+            self.retry_mode = True
+            self.status.setText("Failed")
+            self.status.setStyleSheet(
+                "font-size: 17px; font-weight: bold; color: #f38ba8;"
+            )
+            self.dot.setText("⚠️")
+            self.clock.setText("")
+            self.hint.setText(
+                f"{msg}\nYour audio is kept: retry whenever you are ready."
+            )
+            self.setFixedSize(400, 210)
+            for b in self._fail_btns:
+                b.show()
+
+        def _retry(self):
+            if not self.retry_mode:
+                return
+            self.retry_mode = False
+            for b in self._fail_btns:
+                b.hide()
+            self.setFixedSize(340, 110)
+            self.status.setText("Transcribing…")
+            self.status.setStyleSheet(
+                "font-size: 17px; font-weight: bold; color: #f9e2af;"
+            )
+            self.dot.setText("⏳")
+            self.hint.setText("retrying…")
+            self.worker = Worker()
+            self.worker.done.connect(self._on_text)
+            self.worker.failed.connect(self._on_fail)
+            self.worker.start()
+            self.conn_watch.start(10000)
+
+        def _open_keys(self):
+            self.key_win = KeyEditor()
+            self.key_win.show()
+            self.key_win.raise_()
+            self.key_win.activateWindow()
 
         def _on_text(self, text: str):
+            self.conn_watch.stop()
             if not text or "(empty)" in text[:20]:
                 self._end("No speech detected in the audio.", error=True)
                 return
@@ -548,7 +769,9 @@ def run_gui() -> None:
             if ev.key() == Qt.Key.Key_Escape:
                 self.cancel()
             elif ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if not self.finishing:
+                if self.retry_mode:
+                    self._retry()
+                elif not self.finishing:
                     self.finish()
 
         def mousePressEvent(self, ev):
@@ -562,19 +785,27 @@ def run_gui() -> None:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
-    box = Box()
-    box.show()
+    if mode == "keys":
+        win = KeyEditor(first_run=True)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+    else:
+        box = Box()
+        box.show()
     sys.exit(app.exec())
 
 
 def main() -> None:
     if not KEY_FILE.exists():
+        # no key yet: open the key setup window instead of just complaining
         subprocess.run(
-            ["notify-send", "-u", "critical", "-a", "Dictation",
-             "API key not found", f"Save your Gemini API key to {KEY_FILE}"],
+            ["notify-send", "-a", "Dictation",
+             "Paste your Gemini API key in the window that just opened"],
             check=False,
         )
-        sys.exit(1)
+        run_gui(mode="keys")
+        return
 
     if PID_FILE.exists():
         try:
