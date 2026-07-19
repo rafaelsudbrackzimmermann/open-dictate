@@ -64,7 +64,7 @@ Extras you get for free:
 ## Install
 
 ```bash
-git clone https://github.com/YOUR-USER/open-dictate.git
+git clone https://github.com/rafaelsudbrackzimmermann/open-dictate.git
 cd open-dictate
 bash install.sh
 ```
