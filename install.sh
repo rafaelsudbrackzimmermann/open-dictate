@@ -1,5 +1,5 @@
 #!/bin/bash
-# open-dictate installer — voice dictation with the free Gemini API
+# open-dictate installer: voice dictation with the free Gemini API
 # Usage: bash install.sh
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -26,7 +26,7 @@ if [ -f "$DIR/ydotoold.service" ] && command -v ydotoold >/dev/null; then
     sudo systemctl daemon-reload
     sudo systemctl enable --now ydotoold.service
 else
-    echo "WARNING: ydotool not available — auto-paste will be disabled."
+    echo "WARNING: ydotool not available: auto-paste will be disabled."
     echo "(The text will still go to the clipboard and the review window.)"
 fi
 
@@ -68,7 +68,7 @@ if command -v kbuildsycoca6 >/dev/null && command -v kwriteconfig6 >/dev/null; t
     kwriteconfig6 --file kglobalshortcutsrc --group services \
         --group open-dictate.desktop --key _launch "Ctrl+Alt+D"
     echo "KDE shortcut registered: Ctrl+Alt+D"
-    echo "IMPORTANT: log out and back in — KDE only activates new app"
+    echo "IMPORTANT: log out and back in: KDE only activates new app"
     echo "shortcuts at session start."
 else
     echo "Non-KDE desktop detected. Bind a keyboard shortcut manually to:"

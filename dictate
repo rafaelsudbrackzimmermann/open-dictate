@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Voice dictation powered by the free Gemini API — Wispr Flow style.
+"""Voice dictation powered by the free Gemini API, Wispr Flow style.
 
 1st hotkey press: opens a small overlay and starts recording.
 2nd press (or Enter/click on the overlay): stops, transcribes, delivers text.
@@ -7,7 +7,7 @@ Esc on the overlay: cancels without transcribing.
 
 The transcribed text is auto-pasted where your cursor is (via ydotool,
 if available), copied to the clipboard, and shown in an editable review
-window — always the same window, new dictations replace its content.
+window. It is always the same window:, new dictations replace its content.
 """
 
 import base64
@@ -32,7 +32,7 @@ KEY_FILE = CONFIG_DIR / "api_key"
 STATS_FILE = CONFIG_DIR / "stats.json"
 
 # Model cascade: use the best model until its daily free quota runs out,
-# then fall through to the next one. Daily limits vary per account — check
+# then fall through to the next one. Daily limits vary per account. Check
 # yours at https://aistudio.google.com/rate-limit and adjust if needed.
 MODELS = [
     ("gemini-3.5-flash", "3.5F", 20),
@@ -55,6 +55,21 @@ PROMPT = (
     "no comments. If the audio contains no intelligible speech, reply "
     "exactly: (empty)"
 )
+
+# Optional user style preferences: free-form text in
+# ~/.config/open-dictate/style.txt, appended to the transcription prompt.
+# Example: "Never use em dashes. Keep sentences short and natural."
+STYLE_FILE = CONFIG_DIR / "style.txt"
+
+
+def build_prompt(base: str) -> str:
+    try:
+        style = STYLE_FILE.read_text().strip()
+    except FileNotFoundError:
+        return base
+    if not style:
+        return base
+    return f"{base}\n\nUser style preferences (follow them): {style}"
 
 YDOTOOL_SOCKET = "/run/ydotoold.sock"
 
@@ -99,7 +114,7 @@ def transcribe(wav_path: Path) -> tuple[str, str]:
     body = json.dumps({
         "contents": [{
             "parts": [
-                {"text": PROMPT},
+                {"text": build_prompt(PROMPT)},
                 {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
             ],
         }],
@@ -170,7 +185,7 @@ def transcribe_groq(wav_path: Path) -> str:
         body = json.dumps({
             "model": GROQ_LLM,
             "messages": [
-                {"role": "system", "content": (
+                {"role": "system", "content": build_prompt(
                     "Correct and organize the user's dictated text in its "
                     "original language: proper punctuation, no filler words, "
                     "no repetitions, faithfully keeping the meaning. Reply "
@@ -201,12 +216,59 @@ def run_gui() -> None:
         QVBoxLayout, QWidget,
     )
 
+    class StyleEditor(QWidget):
+        """Window for editing the user's writing style preferences."""
+
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Dictation: writing style")
+            self.resize(520, 280)
+            self.setStyleSheet(
+                "QWidget { background-color: #1e1e2e; color: #cdd6f4; }"
+                "QPlainTextEdit { background-color: #313244; border-radius: 8px;"
+                "  padding: 10px; font-size: 14px; color: #cdd6f4; }"
+                "QPushButton { background-color: #45475a; border-radius: 6px;"
+                "  padding: 8px 18px; font-size: 14px; }"
+                "QPushButton:hover { background-color: #585b70; }"
+            )
+            info = QLabel(
+                "Write here how you want your dictations to be written.\n"
+                "Examples: no em dashes; formal language; bullet-point lists."
+            )
+            info.setStyleSheet("color: #6c7086; font-size: 12px;")
+            self.edit = QPlainTextEdit()
+            try:
+                self.edit.setPlainText(STYLE_FILE.read_text())
+            except FileNotFoundError:
+                pass
+            save_btn = QPushButton("💾 Save")
+            save_btn.clicked.connect(self.save)
+            cancel_btn = QPushButton("Cancel")
+            cancel_btn.clicked.connect(self.close)
+            row = QHBoxLayout()
+            row.addStretch()
+            row.addWidget(save_btn)
+            row.addWidget(cancel_btn)
+            lay = QVBoxLayout(self)
+            lay.addWidget(info)
+            lay.addWidget(self.edit)
+            lay.addLayout(row)
+
+        def save(self):
+            STYLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            STYLE_FILE.write_text(self.edit.toPlainText().strip() + "\n")
+            self.close()
+
+        def keyPressEvent(self, ev):
+            if ev.key() == Qt.Key.Key_Escape:
+                self.close()
+
     class Editor(QWidget):
         """Editable window with the transcript, for reviewing before use."""
 
         def __init__(self, text: str, stats_line: str):
             super().__init__()
-            self.setWindowTitle("Dictation — review text")
+            self.setWindowTitle("Dictation: review text")
             self.resize(560, 320)
             # appear without stealing focus from where the text was pasted
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -232,12 +294,15 @@ def run_gui() -> None:
             self.copy_btn.clicked.connect(self.copy_text)
             close_btn = QPushButton("Close")
             close_btn.clicked.connect(self.close)
+            style_btn = QPushButton("⚙️ Style")
+            style_btn.clicked.connect(self.open_style)
             info = QLabel(stats_line)
             info.setStyleSheet("color: #6c7086; font-size: 12px;")
 
             row = QHBoxLayout()
             row.addWidget(info)
             row.addStretch()
+            row.addWidget(style_btn)
             row.addWidget(self.copy_btn)
             row.addWidget(close_btn)
             lay = QVBoxLayout(self)
@@ -253,6 +318,12 @@ def run_gui() -> None:
             self.copy_btn.setText("✅ Copied!")
             QTimer.singleShot(1500, lambda: self.copy_btn.setText("📋 Copy"))
 
+        def open_style(self):
+            self.style_win = StyleEditor()
+            self.style_win.show()
+            self.style_win.raise_()
+            self.style_win.activateWindow()
+
         def _on_sigusr2(self, *_):
             self._incoming = True
 
@@ -267,7 +338,7 @@ def run_gui() -> None:
                 return
             if not new_text:
                 return
-            # replace the previous text — each new dictation clears the window
+            # replace the previous text: each new dictation clears the window
             self.edit.setPlainText(new_text)
             cursor = self.edit.textCursor()
             cursor.movePosition(cursor.MoveOperation.End)
@@ -312,7 +383,7 @@ def run_gui() -> None:
                     self.done.emit(transcribe_groq(WAV_FILE))
                     return
                 except Exception as e:
-                    self.failed.emit(f"{gemini_err} — and Groq also failed: {e}")
+                    self.failed.emit(f"{gemini_err}. Groq also failed too: {e}")
                     return
             self.failed.emit(gemini_err)
 
@@ -417,7 +488,7 @@ def run_gui() -> None:
             stats_line = f"{engine} · today: {usage_line()}"
             subprocess.run(
                 ["notify-send", "-a", "Dictation",
-                 f"✅ Copied! Paste with Ctrl+V — {stats_line}"],
+                 f"✅ Copied! Paste with Ctrl+V ({stats_line})"],
                 check=False,
             )
             # release the PID so a new dictation can start while the review
