@@ -13,10 +13,12 @@ window. It is always the same window: new dictations replace its content.
 import base64
 import json
 import os
+import queue
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -120,6 +122,31 @@ def usage_line() -> str:
     )
 
 
+def err_detail(e: Exception, limit: int = 220) -> str:
+    """Readable description of an API/network failure, for showing the user.
+
+    HTTP errors carry the real explanation in the response body (invalid
+    key, quota, bad request…); surface it instead of just the status code.
+    """
+    if isinstance(e, urllib.error.HTTPError):
+        msg = ""
+        try:
+            body = e.read().decode(errors="replace")
+            try:
+                msg = json.loads(body)["error"]["message"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                msg = body.strip()
+        except Exception:
+            pass
+        detail = f"HTTP {e.code} {e.reason}"
+        if msg:
+            detail += f": {msg}"
+        return detail[:limit]
+    if isinstance(e, urllib.error.URLError):
+        return f"network failure: {e.reason}"[:limit]
+    return (str(e) or type(e).__name__)[:limit]
+
+
 def transcribe(wav_path: Path) -> tuple[str, str]:
     """Try each model in the cascade; return (text, model label)."""
     api_key = KEY_FILE.read_text().strip()
@@ -166,6 +193,11 @@ def transcribe(wav_path: Path) -> tuple[str, str]:
     raise RuntimeError("Daily Gemini quota exhausted on every model")
 
 
+# Cloudflare (fronting the Groq API) blocks Python's default user-agent
+# ("Python-urllib/3.x") with a 403 "error code: 1010". A custom one works.
+USER_AGENT = "open-dictate/1.0"
+
+
 def transcribe_groq(wav_path: Path) -> str:
     """Plan B: transcribe with Whisper on Groq, clean up with Llama."""
     key = GROQ_KEY_FILE.read_text().strip()
@@ -190,6 +222,7 @@ def transcribe_groq(wav_path: Path) -> str:
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": USER_AGENT,
         },
     )
     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -215,6 +248,7 @@ def transcribe_groq(wav_path: Path) -> str:
             headers={
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
             },
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -222,6 +256,71 @@ def transcribe_groq(wav_path: Path) -> str:
         return data["choices"][0]["message"]["content"].strip()
     except Exception:
         return raw_text
+
+
+# Hedged race: if Gemini stays silent for this many seconds, Groq is
+# launched in parallel and whichever finishes first wins.
+HEDGE_DELAY = 20
+
+
+def transcribe_hedged(wav_path: Path) -> tuple[str, str]:
+    """Return (engine, text). Gemini starts first; if it takes longer than
+    HEDGE_DELAY, Groq joins the race WITHOUT cancelling Gemini — whichever
+    finishes first wins. On normal days Groq is never even called. If
+    everything fails, raises RuntimeError with the composed message.
+    """
+    results = queue.Queue()
+
+    def run_gemini():
+        try:
+            text, label = transcribe(wav_path)
+            results.put(("gemini", f"Gemini {label}", text, None))
+        except Exception as e:
+            results.put(("gemini", None, None, e))
+
+    def run_groq():
+        try:
+            results.put(("groq", "Groq", transcribe_groq(wav_path), None))
+        except Exception as e:
+            results.put(("groq", None, None, e))
+
+    threading.Thread(target=run_gemini, daemon=True).start()
+    groq_available = GROQ_KEY_FILE.exists()
+    groq_started = False
+    errors = {}
+    pending = 1
+    while pending:
+        wait = HEDGE_DELAY if groq_available and not groq_started else None
+        try:
+            source, engine, text, err = results.get(timeout=wait)
+        except queue.Empty:
+            # Gemini silent for HEDGE_DELAY seconds: Groq joins the race
+            threading.Thread(target=run_groq, daemon=True).start()
+            groq_started = True
+            pending += 1
+            continue
+        if err is None:
+            return engine, text
+        errors[source] = err
+        pending -= 1
+        if source == "gemini" and groq_available and not groq_started:
+            # Gemini failed fast: launch Groq now, skip the hedge delay
+            threading.Thread(target=run_groq, daemon=True).start()
+            groq_started = True
+            pending += 1
+
+    e = errors["gemini"]
+    if isinstance(e, urllib.error.HTTPError) and e.code in (429, 404):
+        gemini_err = ("Daily Gemini quota exhausted on every "
+                      "model! It resets overnight (midnight PT).")
+    elif isinstance(e, urllib.error.HTTPError):
+        gemini_err = f"Gemini API error: {err_detail(e)}"
+    else:
+        gemini_err = f"Gemini: {err_detail(e)}"
+    if "groq" in errors:
+        raise RuntimeError(f"{gemini_err}. Groq also failed: "
+                           f"{err_detail(errors['groq'])}")
+    raise RuntimeError(gemini_err)
 
 
 def run_gui(mode: str = "record") -> None:
@@ -489,29 +588,12 @@ def run_gui(mode: str = "record") -> None:
                 self.failed.emit("No internet connection.")
                 return
             try:
-                text, label = transcribe(WAV_FILE)
-                self.engine = f"Gemini {label}"
-                self.done.emit(text)
-                return
-            except urllib.error.HTTPError as e:
-                if e.code in (429, 404):
-                    gemini_err = ("Daily Gemini quota exhausted on every "
-                                  "model! It resets overnight (midnight PT).")
-                else:
-                    gemini_err = f"Gemini API error ({e.code})"
+                engine, text = transcribe_hedged(WAV_FILE)
             except Exception as e:
-                gemini_err = str(e)
-
-            # plan B: Groq (if a key is configured)
-            if GROQ_KEY_FILE.exists():
-                try:
-                    self.engine = "Groq"
-                    self.done.emit(transcribe_groq(WAV_FILE))
-                    return
-                except Exception as e:
-                    self.failed.emit(f"{gemini_err}. Groq also failed: {e}")
-                    return
-            self.failed.emit(gemini_err)
+                self.failed.emit(str(e))
+                return
+            self.engine = engine
+            self.done.emit(text)
 
     class Box(QWidget):
         def __init__(self):
@@ -548,13 +630,16 @@ def run_gui(mode: str = "record") -> None:
             # "failed" mode buttons: hidden until an error happens
             self.retry_btn = QPushButton("🔄 Retry")
             self.retry_btn.clicked.connect(self._retry)
+            self.copy_err_btn = QPushButton("📋 Copy error")
+            self.copy_err_btn.clicked.connect(self._copy_err)
             self.key_btn = QPushButton("🔑")
             self.key_btn.setToolTip("API keys")
             self.key_btn.setStyleSheet(KEY_BTN_STYLE)
             self.key_btn.clicked.connect(self._open_keys)
             self.abort_btn = QPushButton("Cancel")
             self.abort_btn.clicked.connect(self.cancel)
-            self._fail_btns = (self.retry_btn, self.key_btn, self.abort_btn)
+            self._fail_btns = (self.retry_btn, self.copy_err_btn,
+                               self.key_btn, self.abort_btn)
             btn_row = QHBoxLayout()
             for b in self._fail_btns:
                 b.hide()
@@ -667,10 +752,17 @@ def run_gui(mode: str = "record") -> None:
             )
             self.dot.setText("⚠️")
             self.clock.setText("")
+            self._last_err = msg
             self.hint.setText(
                 f"{msg}\nYour audio is kept: retry whenever you are ready."
             )
-            self.setFixedSize(400, 210)
+            # the error message is mouse-selectable (and the "Copy error"
+            # button grabs the whole thing at once)
+            self.hint.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            # taller box: real API error messages can span several lines
+            self.setFixedSize(460, 250)
             for b in self._fail_btns:
                 b.show()
 
@@ -698,6 +790,17 @@ def run_gui(mode: str = "record") -> None:
             self.key_win.show()
             self.key_win.raise_()
             self.key_win.activateWindow()
+
+        def _copy_err(self):
+            subprocess.run(
+                ["wl-copy"],
+                input=getattr(self, "_last_err", "").encode(),
+                check=False,
+            )
+            self.copy_err_btn.setText("✅ Copied!")
+            QTimer.singleShot(
+                1500, lambda: self.copy_err_btn.setText("📋 Copy error")
+            )
 
         def _on_text(self, text: str):
             self.conn_watch.stop()
